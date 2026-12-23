@@ -23,6 +23,13 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Make room on the runner
+        # The free runner has about 14 GB free; the image is about 7 GB and its build needs as much again. These are
+        # toolkits the runner preinstalls and these jobs never use (Android SDK, .NET, Haskell, CodeQL).
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af > /dev/null
+          df -h /
       - name: Get the compile image from the cache
         id: image
         uses: actions/cache@v4
