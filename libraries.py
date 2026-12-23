@@ -189,11 +189,33 @@ def test_board(archs):
     return None
 
 
+def main_headers(dest, e):
+    """The headers a sketch includes to use the library: its library.properties `includes=` when it names them, else
+    the header named after the library (Adafruit_NeoPixel.h for "Adafruit NeoPixel"), else its .h headers. Chip-only
+    and internal headers (rp2040_pio.h, ir_Template.hpp) are not meant to be included alone."""
+    props = os.path.join(lib_dir(dest, e["name"], e["version"]), "library.properties")
+    if os.path.exists(props):
+        for line in open(props, encoding="utf-8", errors="replace"):
+            if line.startswith("includes="):
+                # Only headers the library really has: ESP32Servo 3.2.1 still names analogWrite.h, long gone.
+                named = [h.strip() for h in line[len("includes="):].split(",") if h.strip() in e["includes"]]
+                if named:
+                    return named
+    squash = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())
+    want = {squash(e["name"]), squash(e["name"]).replace("library", "").replace("arduino", "")}
+    own = [h for h in e["includes"] if squash(h.rsplit(".", 1)[0]) in want]
+    return own or [h for h in e["includes"] if h.endswith(".h")] or e["includes"]
+
+
 def cmd_selftest(dest):
+    """Each pinned library compiles from its main headers, on a board it supports, with the rest of the pinned set
+    available (as a project that locked them all: the worker passes a project's whole lock). Some libraries need one
+    they do not declare (DallasTemperature 4.1.0 includes OneWire.h with no depends= line)."""
     libs = {(e["name"], e["version"]): e for e in load_lock()}
     latest = {}
     for (name, version), e in libs.items():
         latest.setdefault(name, {})[version] = e
+    newest = {n: max(vs, key=version_key) for n, vs in latest.items()}
     failed = []
     for (name, version), e in sorted(libs.items()):
         fqbn = test_board(e["architectures"])
@@ -203,11 +225,10 @@ def cmd_selftest(dest):
         sketch = tempfile.mkdtemp()
         os.makedirs(os.path.join(sketch, "s"))
         with open(os.path.join(sketch, "s", "s.ino"), "w") as f:
-            f.write("".join(f"#include <{h}>\n" for h in e["includes"]) + "void setup(){}\nvoid loop(){}\n")
+            f.write("".join(f"#include <{h}>\n" for h in main_headers(dest, e)) + "void setup(){}\nvoid loop(){}\n")
         args = ["arduino-cli", "compile", "--fqbn", fqbn, "--build-path", os.path.join(sketch, "b")]
-        for d in [name] + e["depends"]:
-            v = version if d == name else max(latest[d], key=version_key)
-            args += ["--library", lib_dir(dest, d, v)]
+        for d in sorted(newest):
+            args += ["--library", lib_dir(dest, d, version if d == name else newest[d])]
         r = subprocess.run(args + [os.path.join(sketch, "s")], capture_output=True, text=True, timeout=600)
         shutil.rmtree(sketch)
         print(("ok  " if r.returncode == 0 else "FAIL") + f" {name}@{version} on {fqbn}")
