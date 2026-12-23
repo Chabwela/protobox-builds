@@ -1,0 +1,47 @@
+# ProtoBox cloud build run (ADR 0030). Copy to .github/workflows/build.yml in the SEPARATE private repository
+# protobox-builds, never in the protobox product repository (its token could push code that deploys).
+# Started by the build-dispatch Edge Function through the ProtoBox Builds GitHub App. One run compiles every queued
+# build, then exits after 90 s without work (15 minutes at most). Each build runs in the protobox-compile container:
+# no network, read-only, no capabilities. The worker key is only in this process's environment, never in the container.
+#
+# The compile image (several GB with the ESP32 and Pico cores) is kept in the Actions cache, not in GitHub Packages:
+# a private package on GitHub Free has 500 MB of storage, the Actions cache 10 GB per repository, free.
+name: build
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: protobox-builds
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the compile image from the cache
+        id: image
+        uses: actions/cache@v4
+        with:
+          path: /tmp/image
+          key: protobox-compile-${{ hashFiles('Dockerfile', 'libraries.lock.json', 'libraries.py') }}
+      - name: Load it, or build it once (10-20 minutes, then cached)
+        run: |
+          if [ -f /tmp/image/protobox-compile.tar ]; then
+            docker load -i /tmp/image/protobox-compile.tar
+          else
+            docker build -t protobox-compile .
+            mkdir -p /tmp/image && docker save -o /tmp/image/protobox-compile.tar protobox-compile
+          fi
+      - name: Compile queued builds
+        env:
+          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
+          WORKER_KEY: ${{ secrets.WORKER_KEY }}
+          SANDBOX_IMAGE: protobox-compile
+          MAX_RUN_SECONDS: "900"
+        run: python3 worker.py --until-idle 90
