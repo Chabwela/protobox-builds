@@ -30,7 +30,7 @@ jobs:
           fi
           docker build -t protobox-compile .
           TEST="$(mktemp -d)"; mkdir -p "$TEST/sketch" "$TEST/out"; chmod 777 "$TEST/out"
-          printf 'void setup(){pinMode(LED_BUILTIN,OUTPUT);}\nvoid loop(){digitalWrite(LED_BUILTIN,HIGH);delay(500);digitalWrite(LED_BUILTIN,LOW);delay(500);}\n' > "$TEST/sketch/sketch.ino"
+          printf '#ifndef LED_BUILTIN\n#define LED_BUILTIN 2\n#endif\nvoid setup(){pinMode(LED_BUILTIN,OUTPUT);}\nvoid loop(){digitalWrite(LED_BUILTIN,HIGH);delay(500);digitalWrite(LED_BUILTIN,LOW);delay(500);}\n' > "$TEST/sketch/sketch.ino"
           for FQBN in arduino:avr:uno arduino:avr:nano:cpu=atmega328 arduino:avr:mega:cpu=atmega2560 esp32:esp32:esp32 rp2040:rp2040:rpipico; do
             rm -f "$TEST"/out/*
             docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
