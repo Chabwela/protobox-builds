@@ -1,0 +1,45 @@
+# Builds the compile image (cores and libraries baked in) into the Actions cache, proves every board compiles, and
+# keeps the cache warm: GitHub drops a cache entry nobody used for 7 days, and rebuilding it inside a student's build
+# would make that build wait 10-20 minutes. Copy to .github/workflows/image.yml in protobox-builds. Run it by hand
+# first, and after changing the Dockerfile. About 2 minutes a run when the cache is there.
+name: image
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1,4"
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the compile image from the cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/image
+          key: protobox-compile-${{ hashFiles('Dockerfile', 'libraries.lock.json', 'libraries.py') }}
+      - name: Load it, or build it and prove every board compiles
+        run: |
+          if [ -f /tmp/image/protobox-compile.tar ]; then
+            docker load -i /tmp/image/protobox-compile.tar
+            exit 0
+          fi
+          docker build -t protobox-compile .
+          TEST="$(mktemp -d)"; mkdir -p "$TEST/sketch" "$TEST/out"; chmod 777 "$TEST/out"
+          printf 'void setup(){pinMode(LED_BUILTIN,OUTPUT);}\nvoid loop(){digitalWrite(LED_BUILTIN,HIGH);delay(500);digitalWrite(LED_BUILTIN,LOW);delay(500);}\n' > "$TEST/sketch/sketch.ino"
+          for FQBN in arduino:avr:uno arduino:avr:nano:cpu=atmega328 arduino:avr:mega:cpu=atmega2560 esp32:esp32:esp32 rp2040:rp2040:rpipico; do
+            rm -f "$TEST"/out/*
+            docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --tmpfs /tmp:rw,exec,size=768m -v "$TEST/sketch:/work/sketch:ro" -v "$TEST/out:/work/out:rw" protobox-compile \
+              arduino-cli compile --fqbn "$FQBN" --build-path /tmp/build --output-dir /work/out /work/sketch
+            echo "ok $FQBN"
+          done
+          # Every pinned library, with its headers, for a board it supports (ADR 0031).
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,exec,size=768m protobox-compile \
+            python3 /home/builder/pb/libraries.py selftest /home/builder/protobox-libs
+          mkdir -p /tmp/image && docker save -o /tmp/image/protobox-compile.tar protobox-compile
