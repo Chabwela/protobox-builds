@@ -17,6 +17,13 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Make room on the runner
+        # The free runner has about 14 GB free; the image is about 7 GB and its build needs as much again. These are
+        # toolkits the runner preinstalls and these jobs never use (Android SDK, .NET, Haskell, CodeQL).
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af > /dev/null
+          df -h /
       - name: Get the compile image from the cache
         uses: actions/cache@v4
         with:
@@ -44,4 +51,5 @@ jobs:
             --tmpfs /tmp:rw,exec,size=768m protobox-compile \
             python3 /home/builder/pb/libraries.py selftest /home/builder/protobox-libs
           # Compressed, and streamed: the image is about 7 GB and a second full copy does not fit on the runner's disk.
+          docker builder prune -af > /dev/null; df -h /
           mkdir -p /tmp/image && docker save protobox-compile | zstd -T0 -3 -q -o /tmp/image/protobox-compile.tar.zst
