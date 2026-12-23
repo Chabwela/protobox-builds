@@ -31,11 +31,13 @@ jobs:
           key: protobox-compile-${{ hashFiles('Dockerfile', 'libraries.lock.json', 'libraries.py') }}
       - name: Load it, or build it once (10-20 minutes, then cached)
         run: |
-          if [ -f /tmp/image/protobox-compile.tar ]; then
-            docker load -i /tmp/image/protobox-compile.tar
+          set -o pipefail
+          if [ -f /tmp/image/protobox-compile.tar.zst ]; then
+            zstd -dc /tmp/image/protobox-compile.tar.zst | docker load
           else
             docker build -t protobox-compile .
-            mkdir -p /tmp/image && docker save -o /tmp/image/protobox-compile.tar protobox-compile
+            # Compressed, and streamed: the image is about 7 GB and a second full copy does not fit on the runner's disk.
+            mkdir -p /tmp/image && docker save protobox-compile | zstd -T0 -3 -q -o /tmp/image/protobox-compile.tar.zst
           fi
       - name: Compile queued builds
         env:
