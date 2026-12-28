@@ -69,12 +69,17 @@ jobs:
       - name: Does a build need the full image?
         id: held
         run: if [ -f "$HOLD_FILE" ]; then echo "full=true" >> "$GITHUB_OUTPUT"; fi
-      - name: Make room on the runner
+      - name: Make room on the runner, if it needs it
         if: steps.held.outputs.full == 'true'
-        # The full image is about 7 GB loaded. These are toolkits the runner preinstalls and these jobs never use.
+        # Loading needs about 9 GB (1.6 GB cached file + 7.2 GB image). Deleting the toolkits the runner preinstalls
+        # and these jobs never use takes up to 3 minutes, so only when the disk has less than 15 GB free.
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
+          avail=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+          if [ "$avail" -lt 15 ]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+            df -h /
+          fi
       - name: Get the full compile image from the cache
         if: steps.held.outputs.full == 'true'
         uses: actions/cache@v4
