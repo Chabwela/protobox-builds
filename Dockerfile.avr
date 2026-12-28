@@ -1,0 +1,33 @@
+# The fast compile sandbox for the AVR boards (Uno, Nano, Mega; ADR 0095): the same as Dockerfile, with only the
+# arduino:avr core. A few hundred MB instead of about 7 GB, so a cloud run loads it in seconds instead of minutes.
+# Same user, paths, libraries and arduino-cli version as the full image, so an AVR build gives the same program in
+# both. worker.py runs it with the same limits: --network none, a read-only filesystem, no capabilities.
+# Keep ARDUINO_CLI_VERSION and AVR_CORE equal to Dockerfile's.
+FROM debian:bookworm-slim
+
+ARG ARDUINO_CLI_VERSION=1.1.1
+ARG AVR_CORE=1.8.6
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl python3 \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --uid 1000 builder
+
+RUN curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh \
+      | BINDIR=/usr/local/bin sh -s "${ARDUINO_CLI_VERSION}"
+
+USER builder
+WORKDIR /home/builder
+ENV ARDUINO_UPDATER_ENABLE_NOTIFICATION=false \
+    ARDUINO_BUILD_CACHE_PATH=/tmp/arduino-cache
+
+RUN arduino-cli config init \
+ && arduino-cli core update-index \
+ && arduino-cli core install "arduino:avr@${AVR_CORE}" \
+ && rm -rf /home/builder/.arduino15/staging
+
+# Every pinned library, as in the full image (ADR 0031): a project's lock means the same here.
+COPY --chown=builder libraries.py libraries.txt libraries.lock.json /home/builder/pb/
+RUN python3 /home/builder/pb/libraries.py install /home/builder/protobox-libs
+
+ENV ARDUINO_DIRECTORIES_DOWNLOADS=/tmp/arduino-downloads
