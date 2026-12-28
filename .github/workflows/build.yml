@@ -37,7 +37,7 @@ jobs:
     env:
       SUPABASE_URL: ${{ vars.SUPABASE_URL }}
       SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
-      HOLD_FILE: ${{ runner.temp }}/held-build.json
+      HOLD_FILE: /tmp/protobox-held-build.json
       SELFTEST: ${{ inputs.selftest }}
     steps:
       - uses: actions/checkout@v4
