@@ -13,9 +13,19 @@ Settings come from the environment (see protobox-compile-worker.env.example):
   COMPILE_TIMEOUT                   seconds before a build is stopped (default 60; ESP32 and Pico get at least 120, ADR 0034)
   ESP32_TEST_RUN                    1 to boot each ESP32 build in QEMU and keep its serial output and output pins (default off, ADR 0034, 0035)
   ESP32_TEST_SECONDS                how long that test run lasts (default 5, at most 20)
+  SANDBOX_BOARDS                    FQBN prefixes the image can build, comma-separated (e.g. arduino:avr:); unset = all.
+                                    A claimed build for another board is kept in HOLD_FILE and the worker exits, so the
+                                    cloud run can load the full image and go on with --resume (ADR 0095)
+  HOLD_FILE                         where that build is kept (default /tmp/protobox-held-build.json)
+  MIN_RUN_SECONDS                   with --until-idle, never stop for idleness before this (default 0). The database
+                                    starts no new cloud run within 4 minutes of the last; a run that ended sooner would
+                                    leave a build queued in that gap with nothing to take it (ADR 0095)
 
 Options:
   --until-idle SECONDS   exit after SECONDS without work (and after MAX_RUN_SECONDS in all, default 900): a cloud run
+  --resume               first build the one kept in HOLD_FILE by a worker whose image could not (ADR 0095)
+  --selftest BOARD       compile Blink for BOARD and print the time, without the queue (no keys needed): measures a
+                         cloud run end to end, including the hand-on to the full image (RUNBOOK)
 
 Student code is compiled here. It is never run on this machine: the only time it executes is the optional ESP32
 test run, inside Espressif's QEMU emulator, in a second container with no network, a read-only program and a time
@@ -460,6 +470,46 @@ def esp32_test_run(image, job_name, out_dir, seconds, run=subprocess.run, source
     return serial.rstrip("\n") + PINS_MARKER + set_by + "\n\nOutput pins:\n" + pin_summary(pin_changes(trace))
 
 
+def job_fqbn(job):
+    """The FQBN a claimed job is built for, as compile_job picks it, or None if it names no known board."""
+    if job.get("fqbn") and job.get("artifact_kind") in ARTIFACT_FILE:
+        return job["fqbn"]
+    return BOARDS[job["board"]][0] if job.get("board") in BOARDS else None
+
+
+def image_can_build(job, prefixes):
+    """Whether an image limited to these FQBN prefixes (SANDBOX_BOARDS; empty = every board) builds this job.
+    A job naming no known board is left to compile_job, which says so."""
+    fqbn = job_fqbn(job)
+    return not prefixes or fqbn is None or any(fqbn.startswith(p) for p in prefixes)
+
+
+def board_prefixes(env):
+    return [p.strip() for p in env.get("SANDBOX_BOARDS", "").split(",") if p.strip()]
+
+
+def hold_job(job, path):
+    """Keeps a claimed build for the next worker of this run: owner-only file, the source never printed."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(job, f)
+
+
+def take_held_job(path):
+    """The build a previous worker kept (removing the file), or None."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            job = json.load(f)
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return job if isinstance(job, dict) and job.get("id") and "source" in job else None
+
+
 def compile_job(job, image, timeout, run=subprocess.run, env=os.environ):
     """Compiles one claimed job. Returns the arguments for firmware_worker_finish (without the key and id)."""
     board = job.get("board")
@@ -537,6 +587,15 @@ class Supabase:
         self.rpc("firmware_worker_finish", {"p_key": self.key, "p_id": job_id, **result})
 
 
+def should_stop(now, began, last_work, until_idle, max_run, min_run=0):
+    """A cloud run ends after until_idle seconds without work, never before min_run, and always by max_run."""
+    if until_idle is None:
+        return False
+    if now - began > max_run:
+        return True
+    return now - last_work > until_idle and now - began >= min_run
+
+
 def until_idle_args(argv):
     """--until-idle SECONDS -> SECONDS, or None to run forever."""
     if "--until-idle" in argv:
@@ -544,10 +603,35 @@ def until_idle_args(argv):
     return None
 
 
+SELFTEST_SOURCE = ("#ifndef LED_BUILTIN\n#define LED_BUILTIN 2\n#endif\nvoid setup(){pinMode(LED_BUILTIN,OUTPUT);}\n"
+                   "void loop(){digitalWrite(LED_BUILTIN,HIGH);delay(500);digitalWrite(LED_BUILTIN,LOW);delay(500);}\n")
+
+
+def selftest(argv, env, run=subprocess.run):
+    """--selftest BOARD: one Blink build through compile_job, as a claimed job would go, with no queue. Returns the
+    exit code: 0 built (or handed on to the full image), 1 not."""
+    hold_file = env.get("HOLD_FILE", "/tmp/protobox-held-build.json")
+    job = take_held_job(hold_file) if "--resume" in argv else None
+    if job is None:
+        job = {"id": "selftest", "board": argv[argv.index("--selftest") + 1], "source": SELFTEST_SOURCE, "libraries": []}
+    if not image_can_build(job, board_prefixes(env)):
+        hold_job(job, hold_file)
+        print(f"selftest {job['board']} needs the full image; handing it on", flush=True)
+        return 0
+    started = time.time()
+    result = compile_job(job, env.get("SANDBOX_IMAGE", "protobox-compile"), int(env.get("COMPILE_TIMEOUT", "60")), run, env)
+    print(f"selftest {job['board']} -> {result['p_status']} in {time.time() - started:.1f} s, "
+          f"{result.get('p_program_bytes')} bytes", flush=True)
+    return 0 if result["p_status"] == "succeeded" else 1
+
+
 def main():
     env = os.environ
+    if "--selftest" in sys.argv:
+        sys.exit(selftest(sys.argv, env))
     until_idle = until_idle_args(sys.argv)
     max_run = int(env.get("MAX_RUN_SECONDS", "900"))
+    min_run = int(env.get("MIN_RUN_SECONDS", "0"))
     began = last_work = time.time()
     missing = [k for k in ("SUPABASE_URL", "SUPABASE_ANON_KEY", "WORKER_KEY") if not env.get(k)]
     if missing:
@@ -555,18 +639,29 @@ def main():
     db = Supabase(env["SUPABASE_URL"], env["SUPABASE_ANON_KEY"], env["WORKER_KEY"])
     image = env.get("SANDBOX_IMAGE", "protobox-compile")
     timeout = int(env.get("COMPILE_TIMEOUT", "60"))
+    prefixes = board_prefixes(env)
+    hold_file = env.get("HOLD_FILE", "/tmp/protobox-held-build.json")
+    held = take_held_job(hold_file) if "--resume" in sys.argv else None
     idle = 2
     print("ProtoBox build worker started", flush=True)
     while True:
-        try:
-            job = db.claim()
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            print(f"queue unreachable: {e}; retrying in 15 s", flush=True)
-            time.sleep(15)
-            continue
+        if held:
+            job, held = held, None
+        else:
+            try:
+                job = db.claim()
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                print(f"queue unreachable: {e}; retrying in 15 s", flush=True)
+                time.sleep(15)
+                continue
+        if job and not image_can_build(job, prefixes):
+            # Claimed, so it stays this run's: the next step loads the full image and builds it first (--resume).
+            hold_job(job, hold_file)
+            print(f"build {job['id']} {job.get('board')} needs the full image; handing it on", flush=True)
+            return
         if not job:
             now = time.time()
-            if until_idle is not None and (now - last_work > until_idle or now - began > max_run):
+            if should_stop(now, began, last_work, until_idle, max_run, min_run):
                 print("no more builds; this run ends", flush=True)
                 return
             time.sleep(idle)

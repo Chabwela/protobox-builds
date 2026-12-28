@@ -1,17 +1,30 @@
-# ProtoBox cloud build run (ADR 0030). Copy to .github/workflows/build.yml in the SEPARATE private repository
-# protobox-builds, never in the protobox product repository (its token could push code that deploys).
-# Started by the build-dispatch Edge Function through the ProtoBox Builds GitHub App. One run compiles every queued
-# build, then exits after 90 s without work (15 minutes at most). Each build runs in the protobox-compile container:
-# no network, read-only, no capabilities. The worker key is only in this process's environment, never in the container.
+# ProtoBox cloud build run (ADR 0030, fast path ADR 0095). Copy to .github/workflows/build.yml in the SEPARATE private
+# repository protobox-builds, never in the protobox product repository (its token could push code that deploys).
+# Started by the build-dispatch Edge Function through the ProtoBox Builds GitHub App. Each build runs in a compile
+# container: no network, read-only, no capabilities. The worker key is only in this process's environment, never in
+# the container.
 #
-# The compile image (several GB with the ESP32 and Pico cores) is kept in the Actions cache, not in GitHub Packages:
-# a private package on GitHub Free has 500 MB of storage, the Actions cache 10 GB per repository, free.
+# Two images, both kept in the Actions cache (a private package on GitHub Free has 500 MB of storage, the Actions cache
+# 10 GB per repository, free):
+#   protobox-compile-avr  Uno, Nano, Mega. About 140 MB cached; restored and loaded in seconds, so an AVR build's
+#                         result is back about half a minute after the student presses Compile.
+#   protobox-compile      every board (ESP32 and Pico need it). About 1.6 GB cached, 7 GB loaded: minutes.
+# The run starts with the AVR image. If it claims a build only the full image can do, the worker keeps that build
+# (HOLD_FILE) and stops; the steps after it load the full image and build it first (--resume), then go on as before.
 name: build
 on:
   workflow_dispatch:
+    inputs:
+      selftest:
+        # Empty (as build-dispatch sends it): take builds from the queue. A board code (uno, esp32, ...): compile Blink
+        # for it without the queue and print the time, to measure a run end to end (RUNBOOK).
+        description: "Self-test board (empty = normal run)"
+        required: false
+        default: ""
 
 concurrency:
-  group: protobox-builds
+  # One queue run at a time. A self-test never takes the queue's slot, nor waits for it.
+  group: ${{ inputs.selftest == '' && 'protobox-builds' || format('selftest-{0}', github.run_id) }}
   cancel-in-progress: false
 
 permissions:
@@ -21,22 +34,55 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+      SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
+      HOLD_FILE: ${{ runner.temp }}/held-build.json
+      SELFTEST: ${{ inputs.selftest }}
     steps:
       - uses: actions/checkout@v4
+      - name: Get the AVR compile image from the cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/avr-image
+          key: protobox-compile-avr-${{ hashFiles('Dockerfile.avr', 'libraries.lock.json', 'libraries.py') }}
+      - name: Load it, or build it once (about 3 minutes, then cached)
+        run: |
+          set -o pipefail
+          if [ -f /tmp/avr-image/protobox-compile-avr.tar.zst ]; then
+            zstd -dc /tmp/avr-image/protobox-compile-avr.tar.zst | docker load
+          else
+            docker build -f Dockerfile.avr -t protobox-compile-avr .
+            mkdir -p /tmp/avr-image && docker save protobox-compile-avr | zstd -T0 -3 -q -o /tmp/avr-image/protobox-compile-avr.tar.zst
+          fi
+      - name: Compile queued builds (Uno, Nano, Mega)
+        env:
+          WORKER_KEY: ${{ secrets.WORKER_KEY }}
+          SANDBOX_IMAGE: protobox-compile-avr
+          SANDBOX_BOARDS: "arduino:avr:"
+          MAX_RUN_SECONDS: "900"
+          # The database starts no new run within 4 minutes of the last (cloud_dispatch_decision): stay until then.
+          MIN_RUN_SECONDS: "240"
+        run: |
+          if [ -n "$SELFTEST" ]; then exec python3 worker.py --selftest "$SELFTEST"; fi
+          python3 worker.py --until-idle 90
+      - name: Does a build need the full image?
+        id: held
+        run: if [ -f "$HOLD_FILE" ]; then echo "full=true" >> "$GITHUB_OUTPUT"; fi
       - name: Make room on the runner
-        # The free runner has about 14 GB free; the image is about 7 GB and its build needs as much again. These are
-        # toolkits the runner preinstalls and these jobs never use (Android SDK, .NET, Haskell, CodeQL).
+        if: steps.held.outputs.full == 'true'
+        # The full image is about 7 GB loaded. These are toolkits the runner preinstalls and these jobs never use.
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          sudo docker image prune -af > /dev/null
           df -h /
-      - name: Get the compile image from the cache
-        id: image
+      - name: Get the full compile image from the cache
+        if: steps.held.outputs.full == 'true'
         uses: actions/cache@v4
         with:
           path: /tmp/image
           key: protobox-compile-${{ hashFiles('Dockerfile', 'libraries.lock.json', 'libraries.py') }}
       - name: Load it, or build it once (10-20 minutes, then cached)
+        if: steps.held.outputs.full == 'true'
         run: |
           set -o pipefail
           if [ -f /tmp/image/protobox-compile.tar.zst ]; then
@@ -46,11 +92,12 @@ jobs:
             # Compressed, and streamed: the image is about 7 GB and a second full copy does not fit on the runner's disk.
             mkdir -p /tmp/image && docker save protobox-compile | zstd -T0 -3 -q -o /tmp/image/protobox-compile.tar.zst
           fi
-      - name: Compile queued builds
+      - name: Compile the held build, then any others (every board)
+        if: steps.held.outputs.full == 'true'
         env:
-          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
-          SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
           WORKER_KEY: ${{ secrets.WORKER_KEY }}
           SANDBOX_IMAGE: protobox-compile
           MAX_RUN_SECONDS: "900"
-        run: python3 worker.py --until-idle 90
+        run: |
+          if [ -n "$SELFTEST" ]; then exec python3 worker.py --resume --selftest "$SELFTEST"; fi
+          python3 worker.py --resume --until-idle 90
